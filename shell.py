@@ -15,6 +15,8 @@ from agent import LLMClient
 from memoryManager import (
     add_wrong_question,
     get_next_recommended_poem,
+    load_learning_records,
+    load_user_profile,
     load_wrong_questions,
     save_learning_record,
     update_profile_after_quiz,
@@ -23,15 +25,24 @@ from prompt import (
     APPRECIATION_SYSTEM_PROMPT,
     QUIZ_EVALUATION_SYSTEM_PROMPT,
     QUIZ_SUMMARY_SYSTEM_PROMPT,
-    RECITATION_SYSTEM_PROMPT,
     build_appreciation_user_prompt,
     build_quiz_evaluation_user_prompt,
     build_quiz_summary_user_prompt,
 )
-from RAG import retrieve
+from RAG import ensure_all_indices, retrieve_poems, retrieve_questions
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 QUESTION_BANK_PATH = PROJECT_ROOT / "data" / "questions.CSV"
+POEM_BANK_PATH = PROJECT_ROOT / "data" / "poems.CSV"
+
+RECOVERABLE_LLM_EXCEPTIONS = (
+    RuntimeError,
+    ValueError,
+    TypeError,
+    OSError,
+    ConnectionError,
+    TimeoutError,
+)
 QUIT_WORDS = {"q", "quit", "exit", "退出"}
 
 
@@ -90,6 +101,33 @@ def get_available_poems(question_bank: list[QuizQuestion]) -> list[str]:
     return sorted({question.poem for question in question_bank})
 
 
+def load_poem_bank_titles(csv_path: Path = POEM_BANK_PATH) -> list[str]:
+    """从 poems.csv 读取可选诗词标题。"""
+    if not csv_path.exists():
+        return []
+
+    titles: set[str] = set()
+    with csv_path.open("r", encoding="utf-8-sig", newline="") as file_obj:
+        reader = csv.DictReader(file_obj)
+        for row in reader:
+            title = str(row.get("作品", "")).strip()
+            if title:
+                titles.add(title)
+
+    return sorted(titles)
+
+
+def build_dual_rag_indices() -> dict[str, int]:
+    """初始化时分别构建 questions 与 poems 两套索引并做完整性校验。"""
+    stats = ensure_all_indices(force_rebuild=False)
+    required_keys = {"questions", "poems"}
+    missing_keys = sorted(required_keys - set(stats.keys()))
+    if missing_keys:
+        missing_text = ", ".join(missing_keys)
+        raise RuntimeError(f"知识库初始化不完整，缺少索引：{missing_text}")
+    return stats
+
+
 def choose_poem(poems: list[str]) -> str | None:
     """引导用户选择诗词，支持编号或直接输入诗名。"""
     print("\n可选诗词：")
@@ -117,7 +155,7 @@ def show_mode_menu(poem_name: str) -> str:
     print(f"\n当前诗词：{poem_name}")
     print("请选择学习模式：")
     print("1. 背诵")
-    print("2. 理解")
+    print("2. 新学（注释/翻译）")
     print("3. 赏析")
     print("4. 测验")
     print("8. 重新选择诗词")
@@ -125,14 +163,78 @@ def show_mode_menu(poem_name: str) -> str:
     return input("请输入模式编号: ").strip()
 
 
+def get_poem_material_from_rag(poem_name: str) -> dict[str, str] | None:
+    """
+    功能:
+        从 poems 向量库中检索指定诗词的核心学习材料。
+    参数:
+        poem_name: 作品名称，非空字符串。
+    返回值:
+        dict[str, str] | None: 命中时返回诗人、原文、注释、译文、赏析等字段；未命中返回 None。
+    """
+    results = retrieve_poems(query=f"{poem_name} 原文 注释 译文 赏析", poem=poem_name, k=5)
+    for item in results:
+        original = str(item.get("original", "")).strip()
+        if not original:
+            continue
+
+        return {
+            "poet": str(item.get("poet", "")).strip(),
+            "poem": str(item.get("poem", poem_name)).strip() or poem_name,
+            "dynasty": str(item.get("dynasty", "")).strip(),
+            "original": original,
+            "notes": str(item.get("notes", "")).strip(),
+            "translation": str(item.get("translation", "")).strip(),
+            "appreciation": str(item.get("appreciation", "")).strip(),
+            "content": str(item.get("content", "")).strip(),
+        }
+    return None
+
+
 def get_poem_content_from_rag(poem_name: str) -> str | None:
     """从 RAG 获取诗歌原文。"""
-    results = retrieve(query=f"{poem_name} 原文", poet=None, poem=poem_name, k=3)
-    for item in results:
-        content = item.get("content", "")
-        if "原文" in content or any(char in content for char in "，、。"):
-            return content
+    poem_material = get_poem_material_from_rag(poem_name)
+    if poem_material is not None:
+        return poem_material["original"]
     return None
+
+
+def retrieve_quiz_questions_from_rag(poem_name: str, max_count: int) -> list[QuizQuestion]:
+    """
+    功能:
+        从 questions 向量库检索指定诗词的测验题目。
+    参数:
+        poem_name: 作品名称，非空字符串。
+        max_count: 期望获取的最大题量，正整数。
+    返回值:
+        list[QuizQuestion]: 去重后的题目列表，可能为空。
+    """
+    results = retrieve_questions(query=f"{poem_name} 测验 题目", poem=poem_name, k=max_count)
+
+    parsed_questions: list[QuizQuestion] = []
+    seen_questions: set[str] = set()
+    for item in results:
+        question = str(item.get("question", "")).strip()
+        answer = str(item.get("answer", "")).strip()
+        poet = str(item.get("poet", "")).strip()
+        poem = str(item.get("poem", poem_name)).strip() or poem_name
+
+        if not question or not answer:
+            continue
+        if question in seen_questions:
+            continue
+
+        seen_questions.add(question)
+        parsed_questions.append(
+            QuizQuestion(
+                poet=poet,
+                poem=poem,
+                question=question,
+                answer=answer,
+            )
+        )
+
+    return parsed_questions
 
 
 def handle_recitation(poem_name: str) -> None:
@@ -148,17 +250,18 @@ def handle_recitation(poem_name: str) -> None:
         print("请确保已导入包含诗歌原文的数据。")
         return
 
-    print("\n【整诗展示】")
-    print(poem_content)
-
-    mode_choice = input("\n请选择背诵方式：\n1. 整诗背诵\n2. 诗句填空\n0. 返回\n请输入: ").strip()
+    mode_choice = input("\n请选择背诵方式：\n1. 整诗背诵\n2. 诗句填空\n9. 语音背诵（demo）\n0. 返回\n请输入: ").strip()
 
     if mode_choice == "1":
         _handle_full_recitation(poem_name, poem_content)
     elif mode_choice == "2":
         _handle_fill_blank(poem_name, poem_content)
-    else:
+    elif mode_choice == "9":
+        _handle_voice_recitation(poem_name, poem_content)
+    elif mode_choice == "0":
         print("已返回。")
+    else:
+        print("输入无效，已返回。")
 
 
 def _handle_full_recitation(poem_name: str, poem_content: str) -> None:
@@ -169,12 +272,12 @@ def _handle_full_recitation(poem_name: str, poem_content: str) -> None:
     if not lines:
         lines = poem_content.split("\n")
 
-    correct_count = 0
+    correct_count = 0.0
     total_count = len(lines)
 
     for i, expected_line in enumerate(lines, 1):
         expected_clean = normalize_text(expected_line)
-        print(f"\n第 {i}/{total_count} 句: {expected_line[:10]}...")
+        print(f"\n第 {i}/{total_count} 句（不显示原句，请直接背诵）")
         user_input = input("请背诵这一句（或输入 q 退出）: ").strip()
 
         if user_input.lower() in QUIT_WORDS:
@@ -196,6 +299,44 @@ def _handle_full_recitation(poem_name: str, poem_content: str) -> None:
     print(f"\n背诵完成！得分：{correct_count:.1f}/{total_count} ({score:.0f}%)")
 
     save_learning_record(poem_name=poem_name, mode="背诵", score=correct_count/total_count if total_count > 0 else 0, question_count=total_count)
+
+
+def _handle_voice_recitation(poem_name: str, poem_content: str) -> None:
+    """语音背诵：录音转写后由 LLM 判定准确度。"""
+    try:
+        from voice import run_voice_recitation_workflow
+    except ModuleNotFoundError as exc:
+        print(f"语音模块依赖缺失：{exc.name}。请先安装 requirements.txt 中的依赖。")
+        return
+
+    result = run_voice_recitation_workflow(poem_name=poem_name, standard_text=poem_content)
+    if result is None:
+        print("语音背诵已取消。")
+        return
+
+    print("\n【语音识别文本】")
+    print(result.transcript)
+
+    print("\n【语音背诵判定】")
+    print(f"判定：{'通过' if result.passed else '未通过'}")
+    print(f"得分：{result.score:.1f}/100")
+    if result.error_list:
+        print("错误清单：")
+        for index, item in enumerate(result.error_list, start=1):
+            print(f"{index}. {item}")
+    else:
+        print("错误清单：未发现明显错误。")
+    print(f"改进建议：{result.suggestion}")
+    print(f"判定来源：{result.source}")
+    print(f"音频保存：{result.audio_path}")
+    print(f"转写保存：{result.transcript_path}")
+
+    save_learning_record(
+        poem_name=poem_name,
+        mode="背诵-语音",
+        score=result.score / 100.0,
+        question_count=1,
+    )
 
 
 def _handle_fill_blank(poem_name: str, poem_content: str) -> None:
@@ -237,30 +378,36 @@ def _handle_fill_blank(poem_name: str, poem_content: str) -> None:
 
 
 def handle_understanding(poem_name: str) -> None:
-    """理解模式：展示诗歌注释和翻译，帮助学生理解诗意。"""
+    """新学模式：展示诗歌注释和翻译，帮助学生理解诗意。"""
     print(f"\n{'='*50}")
-    print(f"📚 开始理解学习：《{poem_name}》")
+    print(f"📚 开始新学学习：《{poem_name}》")
     print(f"{'='*50}")
 
     client = try_create_llm_client()
 
-    results = retrieve(query=f"{poem_name} 注释 翻译 理解", poem=poem_name, k=5)
+    poem_material = get_poem_material_from_rag(poem_name)
 
-    if results:
+    if poem_material:
         print("\n【诗歌注释与翻译】")
-        shown_answers = set()
-        for item in results:
-            answer = item.get("answer", "")
-            if answer and answer not in shown_answers and len(answer) > 5:
-                print(f"\n{answer}")
-                shown_answers.add(answer)
-                if len(shown_answers) >= 4:
-                    break
+
+        notes = poem_material.get("notes", "")
+        translation = poem_material.get("translation", "")
+
+        if notes:
+            print("\n【注释】")
+            print(notes[:600])
+        if translation:
+            print("\n【译文】")
+            print(translation[:600])
 
         if client:
             print("\n【AI 助手讲解】")
             try:
-                poem_content = results[0].get("content", "") if results else ""
+                poem_content = (
+                    f"原文：{poem_material.get('original', '')}\n"
+                    f"译文：{poem_material.get('translation', '')}\n"
+                    f"赏析：{poem_material.get('appreciation', '')}"
+                )
                 user_prompt = f"请用通俗易懂的语言，为中学生解释《{poem_name}》的含义：\n{poem_content}"
                 explanation = client.chat(
                     user_message=user_prompt,
@@ -269,7 +416,7 @@ def handle_understanding(poem_name: str) -> None:
                     max_tokens=300,
                 )
                 print(explanation)
-            except Exception as e:
+            except RECOVERABLE_LLM_EXCEPTIONS as e:
                 print(f"AI讲解暂时不可用: {e}")
     else:
         print(f"\n暂无《{poem_name}》的详细注释和翻译数据。")
@@ -278,22 +425,31 @@ def handle_understanding(poem_name: str) -> None:
     print("\n【学习检测】")
     practice_choice = input("是否进行理解检测？（输入 y 开始，不输入则返回）: ").strip()
     if practice_choice.lower() == "y":
-        _run_understanding_quiz(poem_name, client)
+        _run_understanding_quiz(poem_name, poem_material, client)
 
     save_learning_record(poem_name=poem_name, mode="理解", score=1.0, question_count=0)
 
 
-def _run_understanding_quiz(poem_name: str, client: LLMClient | None) -> None:
+def _run_understanding_quiz(
+    poem_name: str,
+    poem_material: dict[str, str] | None,
+    client: LLMClient | None,
+) -> None:
     """理解模式下的简单检测。"""
-    results = retrieve(query=f"{poem_name} 理解 诗意 主旨", poem=poem_name, k=3)
-
-    if not results:
+    if poem_material is None:
         print("没有找到相关的理解性问题。")
         return
 
-    question_item = results[0]
-    question = question_item.get("question", "")
-    answer = question_item.get("answer", "")
+    question = f"请简要概括《{poem_name}》的主旨与情感。"
+    answer = (
+        poem_material.get("appreciation", "")
+        or poem_material.get("translation", "")
+        or poem_material.get("notes", "")
+    )
+
+    if not answer:
+        print("当前诗词缺少可用于判定的讲解内容。")
+        return
 
     print(f"\n理解检测：{question}")
     user_answer = input("你的回答: ").strip()
@@ -315,28 +471,30 @@ def handle_appreciation(poem_name: str) -> None:
 
     client = try_create_llm_client()
 
-    results = retrieve(query=f"{poem_name} 赏析 意境 艺术手法", poem=poem_name, k=5)
+    poem_material = get_poem_material_from_rag(poem_name)
 
-    if results:
+    if poem_material:
         print("\n【赏析要点】")
-        shown_content = set()
-        for item in results:
-            content = item.get("content", "")
-            answer = item.get("answer", "")
-
-            if answer and answer not in shown_content and len(answer) > 10:
-                if any(kw in answer for kw in ["赏析", "意境", "艺术", "情感", "手法", "名句"]):
-                    print(f"\n{answer}")
-                    shown_content.add(answer)
+        appreciation_text = poem_material.get("appreciation", "")
+        if appreciation_text:
+            print(appreciation_text[:900])
+        else:
+            print("暂无完整赏析文本，已展示原文与译文供参考。")
+            print(f"\n原文：{poem_material.get('original', '')[:260]}")
+            print(f"\n译文：{poem_material.get('translation', '')[:260]}")
 
         if client:
             print("\n【AI 赏析】")
             try:
-                poem_info = "\n".join([item.get("content", "")[:200] for item in results[:2]])
+                poem_info = (
+                    f"原文：{poem_material.get('original', '')}\n"
+                    f"译文：{poem_material.get('translation', '')}\n"
+                    f"赏析：{poem_material.get('appreciation', '')}"
+                )
                 user_prompt = build_appreciation_user_prompt(
                     poem_name=poem_name,
                     poem_content=poem_info,
-                    poet=results[0].get("poet", "未知")
+                    poet=poem_material.get("poet", "未知"),
                 )
                 appreciation = client.chat(
                     user_message=user_prompt,
@@ -345,7 +503,7 @@ def handle_appreciation(poem_name: str) -> None:
                     max_tokens=300,
                 )
                 print(appreciation)
-            except Exception:
+            except RECOVERABLE_LLM_EXCEPTIONS:
                 pass
     else:
         if client:
@@ -359,41 +517,41 @@ def handle_appreciation(poem_name: str) -> None:
                     max_tokens=300,
                 )
                 print(appreciation)
-            except Exception:
+            except RECOVERABLE_LLM_EXCEPTIONS:
                 print(f"暂无《{poem_name}》的赏析数据，AI赏析暂时不可用。")
         else:
             print(f"暂无《{poem_name}》的赏析数据。")
 
     print("\n【名句赏析练习】")
-    _practice_famous_line(poem_name, client)
+    _practice_famous_line(poem_name, poem_material)
 
     save_learning_record(poem_name=poem_name, mode="赏析", score=1.0, question_count=0)
 
 
-def _practice_famous_line(poem_name: str, client: LLMClient | None) -> None:
+def _practice_famous_line(
+    poem_name: str,
+    poem_material: dict[str, str] | None,
+) -> None:
     """名句赏析练习。"""
-    results = retrieve(query=f"{poem_name} 名句 赏析", poem=poem_name, k=3)
-
-    famous_line_keywords = ["大漠孤烟直", "长河落日圆", "海内存知己", "天涯若比邻", "春风得意", "一日看尽"]
-
-    for item in results:
-        answer = item.get("answer", "")
-        if any(kw in answer for kw in famous_line_keywords):
-            question = item.get("question", "")
-            print(f"\n题目：{question}")
-            print(f"参考赏析：{answer[:150]}...")
-            break
-    else:
+    if poem_material is None:
         print("暂无名句赏析练习数据。")
+        return
 
+    original = poem_material.get("original", "")
+    appreciation = poem_material.get("appreciation", "")
+    if not original or not appreciation:
+        print("暂无名句赏析练习数据。")
+        return
 
-def load_mock_user_profile() -> dict[str, str]:
-    """读取用户画像占位实现。"""
-    return {
-        "学习阶段": "复习",
-        "理解能力": "弱",
-        "背诵能力": "中",
-    }
+    lines = [line.strip() for line in re.split(r"[。！？!?]", original) if line.strip()]
+    if not lines:
+        print("暂无名句赏析练习数据。")
+        return
+
+    famous_line = max(lines, key=len)
+    print(f"\n《{poem_name}》名句赏析练习")
+    print(f"\n题目：请赏析名句“{famous_line}”")
+    print(f"参考赏析：{appreciation[:180]}...")
 
 
 def decide_teaching_strategy(profile: dict[str, str]) -> str:
@@ -553,7 +711,7 @@ def evaluate_answer_with_llm(
             temperature=0.1,
             max_tokens=300,
         )
-    except Exception:
+    except RECOVERABLE_LLM_EXCEPTIONS:
         return None
 
     data = extract_json_object(raw_reply)
@@ -732,25 +890,38 @@ def build_llm_summary(
             temperature=0.2,
             max_tokens=220,
         )
-    except Exception:
+    except RECOVERABLE_LLM_EXCEPTIONS:
         return None
 
 
 def handle_quiz(poem_name: str, question_bank: list[QuizQuestion]) -> None:
     """测验模式主流程。"""
     poem_questions = [question for question in question_bank if question.poem == poem_name]
-    if not poem_questions:
-        print(f"《{poem_name}》暂无可用题目。")
-        return
 
-    profile = load_mock_user_profile()
+    profile = load_user_profile()
     strategy = decide_teaching_strategy(profile)
     print(f"\n已读取用户画像：{profile}")
     print(f"当前教学策略：{strategy}")
 
-    quiz_count = ask_quiz_count(max_count=len(poem_questions))
+    rag_questions = retrieve_quiz_questions_from_rag(
+        poem_name=poem_name,
+        max_count=max(len(poem_questions), 10),
+    )
+
+    candidate_questions: list[QuizQuestion]
+    if rag_questions:
+        candidate_questions = rag_questions
+        print(f"已从 questions 向量库检索到 {len(rag_questions)} 道候选题。")
+    elif poem_questions:
+        candidate_questions = poem_questions
+        print("questions 向量检索未命中，已回退到本地题库。")
+    else:
+        print(f"《{poem_name}》暂无可用题目。")
+        return
+
+    quiz_count = ask_quiz_count(max_count=len(candidate_questions))
     selected_questions = select_questions_by_strategy(
-        all_questions=poem_questions,
+        all_questions=candidate_questions,
         count=quiz_count,
         strategy=strategy,
     )
@@ -780,7 +951,7 @@ def handle_quiz(poem_name: str, question_bank: list[QuizQuestion]) -> None:
             if record.get("final_result") == "incorrect":
                 consecutive_errors += 1
                 if consecutive_errors >= 3:
-                    print(f"\n⚠️ 已连续错误3次，自动记录到错题本。")
+                    print("\n⚠️ 已连续错误3次，自动记录到错题本。")
                     add_wrong_question(
                         poem_name=poem_name,
                         poet=question_item.poet,
@@ -840,13 +1011,40 @@ def start_quiz_or_continue(poem_name: str, question_bank: list[QuizQuestion]) ->
 
 def start_shell() -> None:
     """启动交互式教学 Shell。"""
+    try:
+        index_stats = build_dual_rag_indices()
+        print(
+            f"知识库就绪：questions={index_stats.get('questions', 0)}，"
+            f"poems={index_stats.get('poems', 0)}。"
+        )
+    except (FileNotFoundError, RuntimeError, ValueError, OSError) as exc:
+        print(f"知识库预构建失败，将在运行时按需加载：{exc}")
+
     question_bank = load_question_bank()
-    poems = get_available_poems(question_bank)
+    poems_from_questions = get_available_poems(question_bank)
+    poems_from_poems = load_poem_bank_titles()
+    poems = sorted(set(poems_from_questions) | set(poems_from_poems))
     if not poems:
         raise ValueError("未发现可用诗词，请检查题库内容。")
 
+    profile = load_user_profile()
+    learning_records = load_learning_records()
+    print(f"当前学习画像：{profile}")
+    print(f"历史学习记录：{len(learning_records)} 条")
+
     print("欢迎进入古诗词学习系统。")
-    selected_poem = choose_poem(poems)
+
+    recommended_poem = get_next_recommended_poem(poems)
+    selected_poem: str | None = None
+    if recommended_poem:
+        print(f"📌 推荐诗词：《{recommended_poem}》")
+        use_recommend = input("输入 y 直接学习推荐诗词，其他键自行选择：").strip().lower()
+        if use_recommend == "y":
+            selected_poem = recommended_poem
+
+    if selected_poem is None:
+        selected_poem = choose_poem(poems)
+
     if selected_poem is None:
         print("已退出程序。")
         return

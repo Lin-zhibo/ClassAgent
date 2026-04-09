@@ -8,3 +8,7 @@ chromadb>=0.5.0
 pandas>=2.0.0
 letta>=0.16.0
 aiosqlite>=0.20.0
+numpy>=1.26.0
+sounddevice>=0.4.7
+soundfile>=0.12.1
+pypinyin>=0.52.0
